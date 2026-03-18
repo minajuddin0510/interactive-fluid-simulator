@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <meta name="description" content="FluidCanvas — Interactive real-time fluid simulation. Move your mouse to create flowing neon trails. Click to explode a liquid splash." />
+  <title>FluidCanvas — Interactive Fluid Simulation</title>
+
+  <style>
+    /* ── Reset & Base ───────────────────────────────────────────────── */
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html, body {
+      width: 100%; height: 100%;
+      background: #000;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    /* ── Main canvas fills the entire viewport ──────────────────────── */
+    #c {
+      display: block;
+      width: 100vw; height: 100vh;
+      cursor: crosshair;
+      image-rendering: auto;          /* browser scales the small offscreen canvas smoothly */
+    }
+
+    /* ── Floating control panel (bottom-right) ──────────────────────── */
+    #panel {
+      position: fixed;
+      bottom: 20px; right: 20px;
+      width: 176px;
+      background: rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 14px;
+      padding: 14px 15px 12px;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      color: rgba(255, 255, 255, 0.72);
+      font: 11px/1.5 'Segoe UI', system-ui, -apple-system, sans-serif;
+      z-index: 99;
+    }
+
+    .p-label {
+      display: block;
+      font-size: 9.5px;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+      opacity: 0.5;
+      margin-bottom: 5px;
+    }
+
+    .p-row { margin-bottom: 11px; }
+    .p-row:last-child { margin-bottom: 0; }
+
+    /* ── Theme toggle grid ───────────────────────────────────────── */
+    .theme-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+    }
+
+    .theme-btn, #clearBtn {
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 6px;
+      color: rgba(255,255,255,0.7);
+      font: inherit;
+      font-size: 11px;
+      padding: 5px 0;
+      cursor: pointer;
+      transition: background 0.18s, border-color 0.18s, color 0.18s;
+      text-align: center;
+      width: 100%;
+    }
+    .theme-btn:hover { background: rgba(255,255,255,0.14); }
+    .theme-btn.active {
+      background: rgba(255,255,255,0.22);
+      border-color: rgba(255,255,255,0.38);
+      color: #fff;
+    }
+
+    #clearBtn {
+      background: rgba(255, 60, 60, 0.12);
+      border-color: rgba(255, 60, 60, 0.28);
+      color: rgba(255,160,160,0.85);
+    }
+    #clearBtn:hover { background: rgba(255, 60, 60, 0.26); }
+
+    /* ── Viscosity range slider ──────────────────────────────────── */
+    .vis-row { display: flex; align-items: center; gap: 6px; }
+    .vis-lbl { font-size: 9.5px; opacity: 0.45; white-space: nowrap; }
+
+    input[type=range] {
+      flex: 1;
+      -webkit-appearance: none;
+      appearance: none;
+      height: 3px;
+      background: rgba(255,255,255,0.18);
+      border-radius: 2px;
+      outline: none;
+      cursor: pointer;
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 13px; height: 13px;
+      background: rgba(255,255,255,0.85);
+      border-radius: 50%;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    input[type=range]::-moz-range-thumb {
+      width: 13px; height: 13px;
+      background: rgba(255,255,255,0.85);
+      border: none; border-radius: 50%;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+
+<div id="panel">
+  <div class="p-row">
+    <span class="p-label">Color Theme</span>
+    <div class="theme-grid">
+      <button class="theme-btn active" data-theme="neon">Neon</button>
+      <button class="theme-btn"        data-theme="fire">Fire</button>
+      <button class="theme-btn"        data-theme="ice">Ice</button>
+      <button class="theme-btn"        data-theme="matrix">Matrix</button>
+    </div>
+  </div>
+  <div class="p-row">
+    <span class="p-label">Viscosity</span>
+    <div class="vis-row">
+      <span class="vis-lbl">Low</span>
+      <input type="range" id="viscSlider" min="0" max="100" value="18" />
+      <span class="vis-lbl">High</span>
+    </div>
+  </div>
+  <div class="p-row">
+    <button id="clearBtn">Clear</button>
+  </div>
+</div>
+
+<script>
+/*
+ * ═══════════════════════════════════════════════════════════════
+ *  App Name   : FluidCanvas — Interactive Fluid Simulation
+ *  Description: Full-screen real-time fluid simulation driven by
+ *               mouse / touch input. Move to trail; click to splash.
+ *  Algorithm  : Jos Stam's "Stable Fluids" (GDC 2003)
+ *               — implicit diffusion (Gauss-Seidel)
+ *               — semi-Lagrangian advection
+ *               — Helmholtz projection (divergence-free correction)
+ *  Author     : Minaj Uddin
+ * ═══════════════════════════════════════════════════════════════
+ */
+
+'use strict';
+
+// ── Simulation constants ────────────────────────────────────────────────────
+const N     = 128;           // Interior grid dimension (N×N cells)
+const SZ    = N + 2;         // Grid size including 1-cell boundary on each side
+const SIZE  = SZ * SZ;       // Total flat-array length
+const ITER  = 8;             // Gauss-Seidel iterations per step (quality vs speed)
+const DT    = 0.14;          // Simulation time-step
+const DISS  = 0.991;         // Density dissipation per frame (< 1 = fade over time)
+const V_DISS = 0.988;        // Velocity dissipation per frame
+
+// ── Runtime parameters (modified by UI) ────────────────────────────────────
+let DIFF = 0.000_06;         // Diffusion coefficient for density
+let VISC = 0.000_001;        // Viscosity (velocity diffusion)
+
+// ── Fluid state — Float32Arrays for maximum throughput ─────────────────────
+const sim = {
+  dens  : new Float32Array(SIZE),   // Density  — current frame
+  densP : new Float32Array(SIZE),   // Density  — sources / previous buffer
+  vx    : new Float32Array(SIZE),   // Velocity X — current
+  vy    : new Float32Array(SIZE),   // Velocity Y — current
+  vxP   : new Float32Array(SIZE),   // Velocity X — sources / previous buffer
+  vyP   : new Float32Array(SIZE),   // Velocity Y — sources / previous buffer
+};
+
+// Swap two array slots inside `sim` in O(1) — avoids copying large buffers
+function swapSim(a, b) { const t = sim[a]; sim[a] = sim[b]; sim[b] = t; }
+
+// ── Color themes — each is an array of [R,G,B] gradient stops ──────────────
+const THEMES = {
+  neon  : [ [0,0,18],   [90,0,180],  [0,210,255],  [255,255,255] ],
+  fire  : [ [0,0,0],    [180,10,0],  [255,110,0],  [255,255,80]  ],
+  ice   : [ [0,0,22],   [0,45,155],  [0,170,255],  [210,245,255] ],
+  matrix: [ [0,0,0],    [0,85,0],    [0,210,50],   [180,255,110] ],
+};
+let currentTheme = 'neon';
+
+// Slow hue-cycle time variable (updated from requestAnimationFrame timestamp)
+let hueTime = 0;
+
+// ── Canvas & off-screen render target ──────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d', { alpha: false });
+
+// We render into a tiny N×N canvas then GPU-scale it to fill the screen.
+// This keeps pixel work at 16 K instead of ~2 M per frame.
+const offC  = document.createElement('canvas');
+offC.width  = N;
+offC.height = N;
+const offCtx = offC.getContext('2d', { alpha: false });
+let offImg, offPx;
+
+let W, H;   // viewport dimensions (updated on resize)
+
+function resizeCanvas() {
+  W = canvas.width  = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  // Re-fetch ImageData after canvas resize
+  offImg = offCtx.createImageData(N, N);
+  offPx  = offImg.data;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// Enable smooth bilinear upscaling of the fluid to screen size
+ctx.imageSmoothingEnabled      = true;
+ctx.imageSmoothingQuality      = 'high';
+
+// ── Grid index helper ───────────────────────────────────────────────────────
+// (i, j) are 1-based interior coordinates; 0 and N+1 are boundary cells.
+function IX(i, j) { return i + SZ * j; }
+
+// ── Core fluid operations ───────────────────────────────────────────────────
+
+// Add scaled source values into a target field.
+function addSource(target, source, dt) {
+  for (let k = 0; k < SIZE; k++) target[k] += dt * source[k];
+}
+
+// Set boundary conditions:
+//   b=1: reflect normal component at LEFT/RIGHT walls (velocity X)
+//   b=2: reflect normal component at TOP/BOTTOM walls (velocity Y)
+//   b=0: copy nearest-interior value (density, pressure)
+function setBnd(b, x) {
+  for (let i = 1; i <= N; i++) {
+    x[IX(0,   i)] = b === 1 ? -x[IX(1, i)] : x[IX(1, i)];
+    x[IX(N+1, i)] = b === 1 ? -x[IX(N, i)] : x[IX(N, i)];
+    x[IX(i,   0)] = b === 2 ? -x[IX(i, 1)] : x[IX(i, 1)];
+    x[IX(i, N+1)] = b === 2 ? -x[IX(i, N)] : x[IX(i, N)];
+  }
+  // Corner cells = average of their two axis-aligned neighbours
+  x[IX(0,   0  )] = 0.5 * (x[IX(1, 0  )] + x[IX(0,   1)]);
+  x[IX(N+1, 0  )] = 0.5 * (x[IX(N, 0  )] + x[IX(N+1, 1)]);
+  x[IX(0,   N+1)] = 0.5 * (x[IX(1, N+1)] + x[IX(0,   N)]);
+  x[IX(N+1, N+1)] = 0.5 * (x[IX(N, N+1)] + x[IX(N+1, N)]);
+}
+
+// Implicit Gauss-Seidel diffusion — unconditionally stable for any dt/diff.
+// Solves:  x = x0 + dt*diff*N²·∇²x   implicitly.
+function diffuse(b, x, x0, diff, dt) {
+  const a   = dt * diff * N * N;
+  const inv = 1.0 / (1.0 + 4.0 * a);
+  for (let k = 0; k < ITER; k++) {
+    for (let j = 1; j <= N; j++) {
+      for (let i = 1; i <= N; i++) {
+        x[IX(i, j)] = (x0[IX(i, j)] + a * (
+          x[IX(i-1, j)] + x[IX(i+1, j)] +
+          x[IX(i, j-1)] + x[IX(i, j+1)]
+        )) * inv;
+      }
+    }
+    setBnd(b, x);
+  }
+}
+
+// Semi-Lagrangian advection — trace a particle backwards through the
+// velocity field and bilinearly sample the source quantity there.
+function advect(b, dst, src, velX, velY, dt) {
+  const dt0 = dt * N;
+  for (let j = 1; j <= N; j++) {
+    for (let i = 1; i <= N; i++) {
+      // Trace back in time
+      let sx = i - dt0 * velX[IX(i, j)];
+      let sy = j - dt0 * velY[IX(i, j)];
+
+      // Clamp to interior grid bounds
+      if (sx < 0.5)     sx = 0.5;
+      if (sx > N + 0.5) sx = N + 0.5;
+      if (sy < 0.5)     sy = 0.5;
+      if (sy > N + 0.5) sy = N + 0.5;
+
+      const i0 = sx | 0;  const i1 = i0 + 1;
+      const j0 = sy | 0;  const j1 = j0 + 1;
+      const s1 = sx - i0; const s0 = 1.0 - s1;
+      const t1 = sy - j0; const t0 = 1.0 - t1;
+
+      // Bilinear interpolation of source quantity
+      dst[IX(i, j)] =
+        s0 * (t0 * src[IX(i0, j0)] + t1 * src[IX(i0, j1)]) +
+        s1 * (t0 * src[IX(i1, j0)] + t1 * src[IX(i1, j1)]);
+    }
+  }
+  setBnd(b, dst);
+}
+
+// Helmholtz / Hodge decomposition — remove divergence from velocity field
+// so the fluid behaves as an incompressible medium.
+// Uses p (pressure) and div (divergence) as temporary work arrays.
+function project(velX, velY, p, div) {
+  const h    = 1.0 / N;         // cell spacing in normalised coords
+  const invH = 0.5 / h;         // = N/2, used in gradient correction step
+
+  // Step 1: Compute divergence of velocity field
+  for (let j = 1; j <= N; j++) {
+    for (let i = 1; i <= N; i++) {
+      div[IX(i, j)] = -0.5 * h * (
+        velX[IX(i+1, j)] - velX[IX(i-1, j)] +
+        velY[IX(i, j+1)] - velY[IX(i, j-1)]
+      );
+      p[IX(i, j)] = 0.0;
+    }
+  }
+  setBnd(0, div);
+  setBnd(0, p);
+
+  // Step 2: Solve Poisson equation for pressure via Gauss-Seidel
+  for (let k = 0; k < ITER; k++) {
+    for (let j = 1; j <= N; j++) {
+      for (let i = 1; i <= N; i++) {
+        p[IX(i, j)] = (
+          div[IX(i, j)] +
+          p[IX(i-1, j)] + p[IX(i+1, j)] +
+          p[IX(i, j-1)] + p[IX(i, j+1)]
+        ) * 0.25;
+      }
+    }
+    setBnd(0, p);
+  }
+
+  // Step 3: Subtract pressure gradient to make velocity divergence-free
+  for (let j = 1; j <= N; j++) {
+    for (let i = 1; i <= N; i++) {
+      velX[IX(i, j)] -= invH * (p[IX(i+1, j)] - p[IX(i-1, j)]);
+      velY[IX(i, j)] -= invH * (p[IX(i, j+1)] - p[IX(i, j-1)]);
+    }
+  }
+  setBnd(1, velX);
+  setBnd(2, velY);
+}
+
+// ── Simulation step helpers ─────────────────────────────────────────────────
+
+// Advance velocity one frame:
+//   add forces → diffuse → project → advect → project
+function stepVelocity() {
+  // 1. Inject external velocity forces accumulated since last frame
+  addSource(sim.vx, sim.vxP, DT);
+  addSource(sim.vy, sim.vyP, DT);
+
+  // 2. Diffuse velocity (implicit, swap buffers so prev holds pre-diffuse state)
+  swapSim('vxP', 'vx');
+  diffuse(1, sim.vx, sim.vxP, VISC, DT);
+  swapSim('vyP', 'vy');
+  diffuse(2, sim.vy, sim.vyP, VISC, DT);
+
+  // 3. Make velocity field incompressible after diffusion
+  project(sim.vx, sim.vy, sim.vxP, sim.vyP);
+
+  // 4. Advect velocity through itself (self-advection)
+  swapSim('vxP', 'vx');
+  swapSim('vyP', 'vy');
+  advect(1, sim.vx, sim.vxP, sim.vxP, sim.vyP, DT);
+  advect(2, sim.vy, sim.vyP, sim.vxP, sim.vyP, DT);
+
+  // 5. Correct divergence introduced by advection
+  project(sim.vx, sim.vy, sim.vxP, sim.vyP);
+
+  // 6. Natural velocity decay so motion settles when undisturbed
+  for (let k = 0; k < SIZE; k++) {
+    sim.vx[k] *= V_DISS;
+    sim.vy[k] *= V_DISS;
+  }
+
+  // Clear force accumulators for next frame
+  sim.vxP.fill(0);
+  sim.vyP.fill(0);
+}
+
+// Advance density one frame:
+//   add sources → diffuse → advect → dissipate
+function stepDensity() {
+  // 1. Inject density sources (from mouse/touch/auto-anim)
+  addSource(sim.dens, sim.densP, DT);
+
+  // 2. Diffuse density
+  swapSim('densP', 'dens');
+  diffuse(0, sim.dens, sim.densP, DIFF, DT);
+
+  // 3. Advect density through current velocity field
+  swapSim('densP', 'dens');
+  advect(0, sim.dens, sim.densP, sim.vx, sim.vy, DT);
+
+  // 4. Slowly fade density so the screen stays clean between interactions
+  for (let k = 0; k < SIZE; k++) sim.dens[k] *= DISS;
+
+  // Clear source accumulator for next frame
+  sim.densP.fill(0);
+}
+
+// ── Color system ────────────────────────────────────────────────────────────
+
+// Interpolate along a multi-stop gradient. t ∈ [0, 1].
+function gradientColor(stops, t) {
+  if (t <= 0) return stops[0];
+  if (t >= 1) return stops[stops.length - 1];
+  const pos = t * (stops.length - 1);
+  const lo  = pos | 0;
+  const hi  = Math.min(lo + 1, stops.length - 1);
+  const f   = pos - lo;
+  const a   = stops[lo];
+  const b   = stops[hi];
+  return [a[0] + f*(b[0]-a[0]), a[1] + f*(b[1]-a[1]), a[2] + f*(b[2]-a[2])];
+}
+
+// Rotate hue of an RGB colour by `angle` radians using standard 3×3 matrix.
+function hueRotate(r, g, b, angle) {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const nr = (0.213 + c*0.787 - s*0.213)*r + (0.213 - c*0.213 + s*0.143)*g + (0.213 - c*0.213 - s*0.787)*b;
+  const ng = (0.715 - c*0.715 - s*0.715)*r + (0.715 + c*0.285 + s*0.140)*g + (0.715 - c*0.715 + s*0.140)*b;
+  const nb = (0.072 - c*0.072 + s*0.928)*r + (0.072 - c*0.072 - s*0.283)*g + (0.072 + c*0.928 + s*0.072)*b;
+  return [
+    nr < 0 ? 0 : nr > 255 ? 255 : nr,
+    ng < 0 ? 0 : ng > 255 ? 255 : ng,
+    nb < 0 ? 0 : nb > 255 ? 255 : nb
+  ];
+}
+
+// ── Pixel rendering ─────────────────────────────────────────────────────────
+// Renders the N×N fluid grid into the off-screen canvas, then stretches it
+// across the full-screen canvas via drawImage (GPU-accelerated scaling).
+function render() {
+  const stops    = THEMES[currentTheme];
+  // Slow sinusoidal hue shift: cycles through ± ~30° over ~20 s
+  const hShift   = Math.sin(hueTime * 0.28) * 0.52;   // radians
+  const doHue    = Math.abs(hShift) > 0.02;
+
+  for (let j = 1; j <= N; j++) {
+    for (let i = 1; i <= N; i++) {
+      const idx  = IX(i, j);
+      const den  = sim.dens[idx];
+      const vxv  = sim.vx[idx];
+      const vyv  = sim.vy[idx];
+
+      // Velocity magnitude scaled into [0, 1] brightness contribution
+      const speed = Math.sqrt(vxv*vxv + vyv*vyv);
+
+      // Combine density and speed for a vivid, layered look:
+      //  — density provides the lingering fluidcolour
+      //  — speed lights up fast-moving areas like glowing plasma
+      const intensity = Math.min(1.0, den * 1.9 + speed * 2.6);
+
+      const pi4 = ((j - 1) * N + (i - 1)) << 2;
+
+      if (intensity < 0.004) {
+        // Below visibility threshold — write black directly
+        offPx[pi4    ] = 0;
+        offPx[pi4 + 1] = 0;
+        offPx[pi4 + 2] = 0;
+        offPx[pi4 + 3] = 255;
+        continue;
+      }
+
+      let [r, g, b] = gradientColor(stops, intensity);
+
+      // Apply gentle global hue shift so the fluid colour slowly breathes
+      if (doHue) [r, g, b] = hueRotate(r, g, b, hShift);
+
+      offPx[pi4    ] = r | 0;
+      offPx[pi4 + 1] = g | 0;
+      offPx[pi4 + 2] = b | 0;
+      offPx[pi4 + 3] = 255;
+    }
+  }
+
+  offCtx.putImageData(offImg, 0, 0);
+  // Stretch the N×N render up to fill the screen
+  ctx.drawImage(offC, 0, 0, W, H);
+}
+
+// ── Fluid injection helpers ─────────────────────────────────────────────────
+
+// Map a screen pixel position (px, py) to a grid cell (1-based).
+function screenToGrid(px, py) {
+  return [
+    Math.max(1, Math.min(N, ((px / W) * N + 1) | 0)),
+    Math.max(1, Math.min(N, ((py / H) * N + 1) | 0))
+  ];
+}
+
+// Inject velocity and density into a circular region of radius `r` (cells).
+function addFluidAt(px, py, fx, fy, r, densAmt) {
+  const [gx, gy] = screenToGrid(px, py);
+  const r2 = r * r;
+  for (let dj = -r; dj <= r; dj++) {
+    for (let di = -r; di <= r; di++) {
+      if (di*di + dj*dj > r2) continue;
+      const ci = gx + di, cj = gy + dj;
+      if (ci < 1 || ci > N || cj < 1 || cj > N) continue;
+      const falloff = 1.0 - Math.sqrt(di*di + dj*dj) / r;
+      const id = IX(ci, cj);
+      sim.vxP[id]   += fx * falloff;
+      sim.vyP[id]   += fy * falloff;
+      sim.densP[id] += densAmt * falloff;
+    }
+  }
+}
+
+// Radial explosion: velocity bursts outward in all directions.
+function addSplash(px, py) {
+  const [gx, gy] = screenToGrid(px, py);
+  const radius   = 20;
+  const strength = 65;
+  for (let dj = -radius; dj <= radius; dj++) {
+    for (let di = -radius; di <= radius; di++) {
+      const d2 = di*di + dj*dj;
+      if (d2 > radius*radius || d2 === 0) continue;
+      const d = Math.sqrt(d2);
+      const falloff = Math.pow(1.0 - d / radius, 2);
+      const ci = gx + di, cj = gy + dj;
+      if (ci < 1 || ci > N || cj < 1 || cj > N) continue;
+      const id = IX(ci, cj);
+      sim.vxP[id]   += (di / d) * strength * falloff;
+      sim.vyP[id]   += (dj / d) * strength * falloff;
+      sim.densP[id] += 6.0 * falloff;
+    }
+  }
+}
+
+// ── Mouse input ─────────────────────────────────────────────────────────────
+let prevX = -1, prevY = -1;
+
+canvas.addEventListener('mousemove', e => {
+  if (prevX < 0) { prevX = e.clientX; prevY = e.clientY; return; }
+  // Scale velocity by cursor delta to match perceived speed
+  const dx = (e.clientX - prevX) * 0.55;
+  const dy = (e.clientY - prevY) * 0.55;
+  addFluidAt(e.clientX, e.clientY, dx, dy, 4, 0.45);
+  prevX = e.clientX;
+  prevY = e.clientY;
+});
+
+canvas.addEventListener('mouseleave', () => { prevX = -1; prevY = -1; });
+
+canvas.addEventListener('mousedown', e => {
+  // Left-click only
+  if (e.button === 0) addSplash(e.clientX, e.clientY);
+});
+
+// ── Touch input (mobile) ─────────────────────────────────────────────────────
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  prevX = t.clientX;
+  prevY = t.clientY;
+  addSplash(t.clientX, t.clientY);
+}, { passive: false });
+
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  if (prevX < 0) { prevX = t.clientX; prevY = t.clientY; return; }
+  const dx = (t.clientX - prevX) * 0.55;
+  const dy = (t.clientY - prevY) * 0.55;
+  addFluidAt(t.clientX, t.clientY, dx, dy, 4, 0.45);
+  prevX = t.clientX;
+  prevY = t.clientY;
+}, { passive: false });
+
+canvas.addEventListener('touchend', () => { prevX = -1; prevY = -1; });
+
+// Space bar clears the simulation
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space') clearFluid();
+});
+
+// ── UI controls ──────────────────────────────────────────────────────────────
+function clearFluid() {
+  sim.dens.fill(0);  sim.densP.fill(0);
+  sim.vx.fill(0);    sim.vy.fill(0);
+  sim.vxP.fill(0);   sim.vyP.fill(0);
+}
+
+document.getElementById('clearBtn').addEventListener('click', clearFluid);
+
+document.querySelectorAll('.theme-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.theme-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentTheme = btn.dataset.theme;
+  });
+});
+
+// Viscosity slider: exponential curve maps 0–100 → near-zero to noticeably thick
+document.getElementById('viscSlider').addEventListener('input', e => {
+  const t = e.target.value / 100;
+  VISC = 0.000_001 + t * t * 0.003;
+});
+
+// ── Auto-animation on load ───────────────────────────────────────────────────
+// Three emitters orbit the centre for ~8 s to greet the user with movement.
+let autoFrames = 0;
+const AUTO_TOTAL = 500;   // ~8.3 s at 60 fps
+
+function autoAnimate() {
+  if (autoFrames >= AUTO_TOTAL) return;
+  autoFrames++;
+
+  const t  = autoFrames * 0.017;   // local time in seconds
+  const cx = W * 0.5;
+  const cy = H * 0.5;
+  const orbitR = Math.min(W, H) * 0.2;
+
+  // Three emitters equally spaced, orbiting + pulsing radius
+  for (let k = 0; k < 3; k++) {
+    const angle  = t * 1.15 + k * (Math.PI * 2 / 3);
+    const radius = orbitR + Math.sin(t * 1.4 + k * 2.1) * orbitR * 0.3;
+    const sx     = cx + Math.cos(angle) * radius;
+    const sy     = cy + Math.sin(angle) * radius;
+
+    // Tangential ("swirling") velocity perpendicular to the orbit radius
+    const speed  = 7.5 + Math.sin(t * 0.9 + k) * 2.5;
+    const fx     = -Math.sin(angle) * speed;
+    const fy     =  Math.cos(angle) * speed;
+
+    addFluidAt(sx, sy, fx, fy, 6, 0.65);
+  }
+
+  // Extra centrepiece burst at the very beginning
+  if (autoFrames === 10) addSplash(cx, cy);
+  if (autoFrames === 60) addSplash(cx - W*0.15, cy + H*0.10);
+  if (autoFrames === 110) addSplash(cx + W*0.15, cy - H*0.10);
+}
+
+// ── Main animation loop ──────────────────────────────────────────────────────
+function loop(timestamp) {
+  hueTime = timestamp * 0.001;   // seconds, drives the slow colour cycle
+
+  autoAnimate();                 // inject auto-fluid for first ~8 s
+
+  stepVelocity();                // advance velocity field one frame
+  stepDensity();                 // advance density field one frame
+  render();                      // rasterise to canvas
+
+  requestAnimationFrame(loop);
+}
+
+// Kick off
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
